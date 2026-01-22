@@ -1,0 +1,16 @@
+# ビルド生成物
+bin/
+obj/
+
+# 発行(Publish)フォルダ
+publish/
+
+# エディタ・IDEの設定ファイル
+.vs/
+.vscode/
+*.user
+
+# 実行ファイル・ライブラリ
+*.exe
+*.dll
+*.pdb
