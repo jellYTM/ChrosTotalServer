@@ -1,311 +1,361 @@
-﻿using System.Runtime.InteropServices;
+﻿#nullable disable
+
+using Microsoft.Toolkit.Uwp.Notifications; // NuGet必須
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Windows.Forms;
-using System.Drawing;
-using System.Net.NetworkInformation;
 
-class Program
+namespace ChrosTouchServer
 {
-    static int Port = 8989;
-
-    [DllImport("kernel32.dll")]
-    static extern IntPtr GetConsoleWindow();
-
-    [DllImport("user32.dll")]
-    static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-
-    [DllImport("shcore.dll")]
-    static extern int SetProcessDpiAwareness(int processDpiAwareness);
-
-    const int SW_HIDE = 0;
-    const int PROCESS_PER_MONITOR_DPI_AWARE = 2;
-
-    static NotifyIcon trayIcon = null!;
-    static Screen targetScreen = null!;
-    static Control marshaler = new Control();
-    
-    // 状態管理
-    static bool isConnected = false; 
-    static Icon iconGreen = null!;
-    static Icon iconRed = null!;
-    static string currentIpAddress = "";
-    
-    // 最終パケット受信時刻
-    static DateTime lastPacketTime = DateTime.MinValue;
-
-    static CancellationTokenSource? cts;
-    static Task? listenerTask;
-    static Task? monitorTask;
-
-    [STAThread]
-    static void Main(string[] args)
+    static class Program
     {
-        try { SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE); } catch { }
-        Console.Title = "Chros Touch Server (Initializing...)";
+        // アプリケーション固有ID
+        private const string APP_ID = "Chros.TouchServer.App.v1";
 
-        marshaler.CreateControl();
-        iconGreen = CreateStatusIcon(Color.LimeGreen);
-        iconRed = CreateStatusIcon(Color.Red);
+        static NotifyIcon trayIcon;
+        static bool isConnected = false;
+        static bool isUsbError = false; 
 
-        if (!NativeMethods.InitializeTouchInjection(10, 1)) 
-        {
-            Console.WriteLine("Error: 管理者権限が必要です。");
-            Console.ReadLine();
-            return;
-        }
+        static DateTime lastPacketTime = DateTime.MinValue;
+        static DateTime lastErrorTime = DateTime.MinValue;
+        static UdpClient udpServer;
+        static CancellationTokenSource cts;
 
-        currentIpAddress = GetLocalIPAddress();
-
-        var screens = Screen.AllScreens;
-        int targetIndex = 0;
-        if (screens.Length > 1)
-        {
-            Console.WriteLine("=== Chros Touch Server ===");
-            for (int i = 0; i < screens.Length; i++)
-            {
-                string type = screens[i].Primary ? "[Main]" : "[Sub]";
-                Console.WriteLine($" {i}: {type} {screens[i].Bounds.Width}x{screens[i].Bounds.Height}");
-            }
-            Console.Write("Input Target Monitor ID > ");
-            string input = Console.ReadLine() ?? ""; 
-            int.TryParse(input, out targetIndex);
-        }
-        targetScreen = screens[targetIndex < screens.Length ? targetIndex : 0];
-
-        Console.Clear();
-        Console.WriteLine("=== Chros Touch Server ===");
-        Console.WriteLine($"Target: {targetIndex}, IP: {currentIpAddress}");
-        Console.WriteLine("\n[Waiting] Chros Display からの接続を待機中...");
-
-        NetworkChange.NetworkAddressChanged += new NetworkAddressChangedEventHandler(AddressChangedCallback);
-
-        StartListenerTask();
-
-        while (!isConnected)
-        {
-            Thread.Sleep(100);
-            if (Environment.HasShutdownStarted) return;
-        }
-
-        Console.WriteLine("\n[Connected] 2秒後に常駐モードへ移行します。");
-        Thread.Sleep(2000);
-
-        var handle = GetConsoleWindow();
-        ShowWindow(handle, SW_HIDE);
-
-        SetupTrayIcon();
-
-        Application.Run(); 
-    }
-
-    static void StartListenerTask()
-    {
-        if (cts != null)
-        {
-            cts.Cancel();
-            try { listenerTask?.Wait(); } catch {}
-            try { monitorTask?.Wait(); } catch {}
-            cts.Dispose();
-        }
-
-        cts = new CancellationTokenSource();
-        listenerTask = Task.Run(() => StartUdpListener(cts.Token));
-        // ★復活: ハートビート監視タスク開始
-        monitorTask = Task.Run(() => MonitorConnection(cts.Token));
-    }
-
-    static void AddressChangedCallback(object? sender, EventArgs e)
-    {
-        Thread.Sleep(1000);
-        string newIp = GetLocalIPAddress();
+        static Rectangle targetScreenBounds;
+        static string targetDeviceName = "";
         
-        marshaler.BeginInvoke(new Action(() => {
-            if (newIp != currentIpAddress)
-            {
-                currentIpAddress = newIp;
-                // Windows側のIPが変わった/切れた -> 即赤
-                isConnected = false;
-                if (trayIcon != null)
-                {
-                    UpdateTrayIcon();
-                    trayIcon.ShowBalloonTip(3000, "Network Changed", "Windows network/IP changed.", ToolTipIcon.Warning);
-                }
-                StartListenerTask();
-            }
-        }));
-    }
+        // ★重要: 通知用画像のパス (PNG変換後)
+        static string notificationPngPath;
 
-    // ★復活: Chromebookの沈黙(Wi-Fi切断)を検知
-    static void MonitorConnection(CancellationToken token)
-    {
-        while (!token.IsCancellationRequested)
+        // 現在表示中のアイコンハンドル (破棄用)
+        static Icon currentIconHandle;
+
+        [STAThread]
+        static void Main()
         {
-            if (isConnected)
-            {
-                // 3秒以上パケットが来ない = 相手の通信が途絶えた
-                if ((DateTime.Now - lastPacketTime).TotalSeconds > 3)
-                {
-                    isConnected = false;
-                    marshaler.BeginInvoke(new Action(() => {
-                        UpdateTrayIcon();
-                        trayIcon?.ShowBalloonTip(3000, "Connection Lost", "Signal from Chros Display lost (Timeout).", ToolTipIcon.Warning);
-                    }));
-                }
-            }
-            Thread.Sleep(1000);
+            Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+
+            // 1. AUMID登録
+            SetProcessAumid();
+
+            // 2. タッチ注入初期化
+            NativeMethods.InitializeTouchInjection(10, 1);
+
+            // 3. 通知用画像の準備 (icon.ico -> logo.png 変換)
+            PrepareNotificationImage();
+
+            var screen = Screen.AllScreens.FirstOrDefault(s => !s.Primary) ?? Screen.PrimaryScreen;
+            targetScreenBounds = screen.Bounds;
+            targetDeviceName = screen.DeviceName;
+
+            // --- トレイアイコン初期化 ---
+            trayIcon = new NotifyIcon();
+            trayIcon.Visible = true;
+            
+            // コンテキストメニュー
+            ContextMenuStrip contextMenu = new ContextMenuStrip();
+            ToolStripMenuItem displayMenu = new ToolStripMenuItem("Select Target Display");
+            contextMenu.Items.Add(displayMenu);
+            displayMenu.DropDownOpening += (s, e) => RefreshDisplayMenu(displayMenu);
+            contextMenu.Items.Add(new ToolStripSeparator());
+            contextMenu.Items.Add("Exit", null, (s, e) => ExitApp());
+            trayIcon.ContextMenuStrip = contextMenu;
+
+            // 初期状態の反映
+            UpdateTrayIcon();
+
+            // サーバー開始
+            cts = new CancellationTokenSource();
+            Thread serverThread = new Thread(() => ReceiveLoop(cts.Token));
+            serverThread.IsBackground = true;
+            serverThread.Start();
+
+            Thread monitorThread = new Thread(() => MonitorConnection(cts.Token));
+            monitorThread.IsBackground = true;
+            monitorThread.Start();
+
+            // 起動通知
+            ShowToast("Chros Touch Server Started", $"Target: {GetFriendlyName(targetDeviceName)}");
+
+            Application.Run();
         }
-    }
 
-    static string GetLocalIPAddress()
-    {
-        try
+        // --- AUMID登録 ---
+        [DllImport("shell32.dll", SetLastError = true)]
+        static extern void SetCurrentProcessExplicitAppUserModelID([MarshalAs(UnmanagedType.LPWStr)] string AppID);
+
+        static void SetProcessAumid()
         {
-            var host = Dns.GetHostEntry(Dns.GetHostName());
-            foreach (var ip in host.AddressList)
-            {
-                if (ip.AddressFamily == AddressFamily.InterNetwork) return ip.ToString();
-            }
+            try { SetCurrentProcessExplicitAppUserModelID(APP_ID); } catch { }
         }
-        catch { }
-        return "Unknown";
-    }
 
-    static void StartUdpListener(CancellationToken token)
-    {
-        UdpClient? udpServer = null;
-        try
+        // --- 通知用画像の準備 (ICO -> PNG変換) ---
+        static void PrepareNotificationImage()
         {
-            udpServer = new UdpClient(Port);
-            IPEndPoint remoteEP = new IPEndPoint(IPAddress.Any, Port);
-
-            while (!token.IsCancellationRequested)
+            try
             {
-                if (udpServer.Available > 0)
+                // 一時フォルダに PNG として保存するパスを作成
+                string tempPng = Path.Combine(Path.GetTempPath(), "ChrosTouchLogo_v2.png");
+                
+                // icon.ico を探す (exeの隣にある前提)
+                string icoPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "icon.ico");
+                
+                Icon sourceIcon;
+                if (File.Exists(icoPath))
                 {
-                    var data = udpServer.Receive(ref remoteEP);
-                    
-                    // パケット受信時は常に時刻更新 (Action 9 Heartbeat もここで更新される)
-                    lastPacketTime = DateTime.Now;
-
-                    if (!isConnected)
-                    {
-                         isConnected = true;
-                         if (trayIcon != null) marshaler.BeginInvoke(new Action(() => UpdateTrayIcon()));
-                    }
-
-                    var message = Encoding.ASCII.GetString(data);
-                    var parts = message.Split(',');
-                    
-                    if (parts.Length == 3)
-                    {
-                        if (int.TryParse(parts[0], out int action) &&
-                            float.TryParse(parts[1], out float normX) &&
-                            float.TryParse(parts[2], out float normY))
-                        {
-                            // 9: Heartbeat -> 時刻更新だけしてスキップ
-                            if (action == 9) continue;
-
-                            // 10: Explicit Disconnect (User Closed App)
-                            if (action == 10)
-                            {
-                                isConnected = false;
-                                marshaler.BeginInvoke(new Action(() => {
-                                    UpdateTrayIcon();
-                                    trayIcon?.ShowBalloonTip(3000, "Disconnected", "Chros Display closed or paused.", ToolTipIcon.Info);
-                                }));
-                                continue;
-                            }
-
-                            // 11: Cable Lost
-                            if (action == 11)
-                            {
-                                isConnected = false;
-                                marshaler.BeginInvoke(new Action(() => {
-                                    UpdateTrayIcon();
-                                    trayIcon?.ShowBalloonTip(3000, "Connection Error", "Cable Connection Lost", ToolTipIcon.Warning);
-                                }));
-                                continue;
-                            }
-                            
-                            // 12: Connected (Explicit Start)
-                            if (action == 12)
-                            {
-                                isConnected = true;
-                                marshaler.BeginInvoke(new Action(() => UpdateTrayIcon()));
-                                continue;
-                            }
-
-                            // Touch Event (0, 1, 2)
-                            int screenX = targetScreen.Bounds.Left + (int)(targetScreen.Bounds.Width * normX);
-                            int screenY = targetScreen.Bounds.Top + (int)(targetScreen.Bounds.Height * normY);
-                            TouchInjector.Inject(action, screenX, screenY);
-                        }
-                    }
+                    sourceIcon = new Icon(icoPath);
                 }
                 else
                 {
-                    Thread.Sleep(1);
+                    // なければexeから抽出
+                    sourceIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                }
+
+                if (sourceIcon != null)
+                {
+                    using (Bitmap bmp = sourceIcon.ToBitmap())
+                    {
+                        // ★重要: Windows通知はPNGしか受け付けないためPNGで保存
+                        bmp.Save(tempPng, System.Drawing.Imaging.ImageFormat.Png);
+                    }
+                    notificationPngPath = tempPng; // パスを記憶
+                    sourceIcon.Dispose();
+                }
+            }
+            catch (Exception ex)
+            {
+                // 失敗したらnullにしておく(デフォルト動作になる)
+                System.Diagnostics.Debug.WriteLine("Image Prep Failed: " + ex.Message);
+                notificationPngPath = null;
+            }
+        }
+
+        // --- トースト通知の発行 ---
+        static void ShowToast(string title, string body)
+        {
+            var builder = new ToastContentBuilder()
+                .AddText(title)
+                .AddText(body);
+
+            // ★PNG画像をアイコンとして強制指定
+            if (!string.IsNullOrEmpty(notificationPngPath) && File.Exists(notificationPngPath))
+            {
+                // URI形式で指定 ("file:///" をつけるとより確実)
+                Uri imageUri = new Uri(notificationPngPath);
+                
+                // AppLogoOverride: これが通知アイコンになります
+                // Crop.None にすると四角いまま、Circleにすると丸く切り抜かれます
+                builder.AddAppLogoOverride(imageUri, ToastGenericAppLogoCrop.None);
+            }
+
+            try { builder.Show(); } catch { }
+        }
+
+        // --- 安全なアイコン生成 (GDIリーク防止) ---
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool DestroyIcon(IntPtr hIcon);
+
+        static void UpdateTrayIcon()
+        {
+            if (trayIcon == null) return;
+
+            string status = isConnected ? "Connected" : "Disconnected";
+            if (isUsbError) status = "Cable Error";
+
+            string friendly = GetFriendlyName(targetDeviceName);
+            string text = $"Chros: {status}\nTarget: {friendly}";
+            if (text.Length >= 63) text = text.Substring(0, 60) + "...";
+            
+            // Invoke不要 (STAThread)
+            trayIcon.Text = text;
+
+            Color color = isConnected ? Color.LimeGreen : Color.Red;
+            Icon newIcon = CreateStatusIcon(color);
+
+            trayIcon.Icon = newIcon;
+
+            if (currentIconHandle != null)
+            {
+                DestroyIcon(currentIconHandle.Handle);
+                currentIconHandle.Dispose();
+            }
+            currentIconHandle = newIcon;
+        }
+
+        static Icon CreateStatusIcon(Color color)
+        {
+            // ベースのアイコンを取得
+            Icon baseIcon;
+            string icoPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "icon.ico");
+
+            if (File.Exists(icoPath)) baseIcon = new Icon(icoPath);
+            else baseIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
+
+            using (Bitmap bmp = baseIcon.ToBitmap())
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                int size = (int)(bmp.Width * 0.4);
+                int x = bmp.Width - size;
+                int y = bmp.Height - size;
+
+                using (Brush brush = new SolidBrush(color))
+                using (Pen pen = new Pen(Color.White, 2))
+                {
+                    g.FillEllipse(brush, x, y, size, size);
+                    g.DrawEllipse(pen, x, y, size, size);
+                }
+
+                IntPtr hIcon = bmp.GetHicon();
+                using (Icon tempIcon = Icon.FromHandle(hIcon))
+                {
+                    Icon result = (Icon)tempIcon.Clone();
+                    DestroyIcon(hIcon);
+                    return result;
                 }
             }
         }
-        catch { }
-        finally { udpServer?.Close(); }
-    }
 
-    static void UpdateTrayIcon()
-    {
-        if (trayIcon == null) return;
-
-        if (isConnected)
+        static string GetFriendlyName(string rawName)
         {
-            trayIcon.Icon = iconGreen;
-            trayIcon.Text = $"Chros Touch: Active - {currentIpAddress}";
+            if (string.IsNullOrEmpty(rawName)) return "Unknown";
+            return rawName.Replace(@"\\.\DISPLAY", "Display ");
         }
-        else
+
+        static void RefreshDisplayMenu(ToolStripMenuItem menu)
         {
-            trayIcon.Icon = iconRed;
-            trayIcon.Text = "Chros Touch: Disconnected";
-        }
-    }
-
-    static void SetupTrayIcon()
-    {
-        trayIcon = new NotifyIcon();
-        isConnected = true;
-        // 初期状態はタイムアウトしないように現在時刻セット
-        lastPacketTime = DateTime.Now;
-        UpdateTrayIcon();
-        trayIcon.Visible = true;
-
-        ContextMenuStrip menu = new ContextMenuStrip();
-        ToolStripMenuItem ipItem = new ToolStripMenuItem("Status / IP Check");
-        ipItem.Click += (s, e) => {
-             MessageBox.Show($"Server IP: {currentIpAddress}\nPort: {Port}\nStatus: {(isConnected ? "Active (Green)" : "Disconnected (Red)")}", "Chros Touch Server Status");
-        };
-        menu.Items.Add(ipItem);
-        menu.Items.Add(new ToolStripSeparator());
-        ToolStripMenuItem exitItem = new ToolStripMenuItem("Exit");
-        exitItem.Click += (s, e) => {
-            trayIcon.Visible = false;
-            Environment.Exit(0);
-        };
-        menu.Items.Add(exitItem);
-        trayIcon.ContextMenuStrip = menu;
-    }
-
-    static Icon CreateStatusIcon(Color color)
-    {
-        using (Bitmap bmp = new Bitmap(16, 16))
-        using (Graphics g = Graphics.FromImage(bmp))
-        {
-            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            using (Brush brush = new SolidBrush(color))
+            menu.DropDownItems.Clear();
+            foreach (var screen in Screen.AllScreens)
             {
-                g.FillEllipse(brush, 1, 1, 14, 14);
+                var currentScreen = screen;
+                string friendly = GetFriendlyName(currentScreen.DeviceName);
+                string label = $"{friendly} ({currentScreen.Bounds.Width}x{currentScreen.Bounds.Height})";
+                if (currentScreen.Primary) label += " [Primary]";
+
+                ToolStripMenuItem item = new ToolStripMenuItem(label);
+                item.Click += (s, e) => {
+                    targetScreenBounds = currentScreen.Bounds;
+                    targetDeviceName = currentScreen.DeviceName;
+                    UpdateTrayIcon();
+                    ShowToast("Target Changed", $"Now controlling:\n{GetFriendlyName(targetDeviceName)}");
+                };
+                if (currentScreen.DeviceName == targetDeviceName) item.Checked = true;
+                menu.DropDownItems.Add(item);
             }
-            return Icon.FromHandle(bmp.GetHicon());
+        }
+
+        static void ReceiveLoop(CancellationToken token)
+        {
+            try
+            {
+                if (udpServer != null) udpServer.Close();
+                udpServer = new UdpClient(8989);
+                udpServer.Client.ReceiveTimeout = 1000;
+                IPEndPoint remoteEP = new IPEndPoint(IPAddress.Any, 0);
+
+                while (!token.IsCancellationRequested)
+                {
+                    try
+                    {
+                        byte[] data = udpServer.Receive(ref remoteEP);
+                        string message = Encoding.UTF8.GetString(data);
+                        string[] parts = message.Split(',');
+
+                        if (parts.Length == 3)
+                        {
+                            int action = int.Parse(parts[0]);
+                            float xRatio = float.Parse(parts[1]);
+                            float yRatio = float.Parse(parts[2]);
+
+                            lastPacketTime = DateTime.Now;
+
+                            if (action == 9) // Heartbeat
+                            {
+                                if (!isUsbError)
+                                {
+                                    if (!isConnected) { 
+                                        isConnected = true; 
+                                        trayIcon.ContextMenuStrip.Invoke((MethodInvoker)delegate { UpdateTrayIcon(); });
+                                    }
+                                }
+                            }
+                            else if (action == 10) // Disconnected
+                            {
+                                isConnected = false;
+                                trayIcon.ContextMenuStrip.Invoke((MethodInvoker)delegate { UpdateTrayIcon(); });
+                                
+                                if ((DateTime.Now - lastErrorTime).TotalSeconds > 1)
+                                    ShowToast("Disconnected", "Chros Display closed.");
+                            }
+                            else if (action == 11) // Cable Error
+                            {
+                                isConnected = false;
+                                isUsbError = true;
+                                trayIcon.ContextMenuStrip.Invoke((MethodInvoker)delegate { UpdateTrayIcon(); });
+
+                                lastErrorTime = DateTime.Now;
+                                ShowToast("Cable Error", "Check HDMI/USB connection.");
+                            }
+                            else if (action == 12) // Connected
+                            {
+                                isUsbError = false;
+                                if (!isConnected) {
+                                    isConnected = true;
+                                    trayIcon.ContextMenuStrip.Invoke((MethodInvoker)delegate { UpdateTrayIcon(); });
+                                    ShowToast("Connected", "Chros Display connected.");
+                                }
+                            }
+                            else // Touch
+                            {
+                                int targetX = targetScreenBounds.X + (int)(xRatio * targetScreenBounds.Width);
+                                int targetY = targetScreenBounds.Y + (int)(yRatio * targetScreenBounds.Height);
+                                TouchInjector.Inject(action, targetX, targetY);
+                            }
+                        }
+                    }
+                    catch (SocketException) { } 
+                    catch (Exception) { }
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("UDP Error: " + ex.Message);
+                ExitApp();
+            }
+        }
+
+        static void MonitorConnection(CancellationToken token)
+        {
+            while (!token.IsCancellationRequested)
+            {
+                if (isConnected && (DateTime.Now - lastPacketTime).TotalSeconds > 3)
+                {
+                    isConnected = false;
+                    trayIcon.ContextMenuStrip.Invoke((MethodInvoker)delegate { UpdateTrayIcon(); });
+                    ShowToast("Connection Lost", "Timeout.");
+                }
+                Thread.Sleep(1000);
+            }
+        }
+
+        static void ExitApp()
+        {
+            cts?.Cancel();
+            udpServer?.Close();
+            if (trayIcon != null) trayIcon.Visible = false;
+            ToastNotificationManagerCompat.History.Clear(); 
+            Application.Exit();
+            Environment.Exit(0);
         }
     }
 }
